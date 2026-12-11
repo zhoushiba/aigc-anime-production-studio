@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import socket
+import threading
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import settings
+from app.database import SessionLocal
+from app.models import GenerationRequestRecord, GenerationTask
 
 
 def _create_task(client: TestClient, auth: dict[str, str], **overrides) -> dict:
@@ -71,7 +81,8 @@ def test_generation_task_detail_is_finished(client: TestClient, auth: dict[str, 
 
 
 def test_generation_timeout_marker(client: TestClient, auth: dict[str, str]) -> None:
-    task = _create_task(client, auth, params={"force_timeout": True})
+    # 固定一个独立 seed：V1.1 幂等哈希包含 seed，避免与前面默认请求（seed=None）哈希相同
+    task = _create_task(client, auth, params={"force_timeout": True}, seed=20240502)
     assert task["status"] == "timeout"
     assert "超时" in task["error"]
 
@@ -276,3 +287,167 @@ def test_dashboard_overview_and_trend(client: TestClient, auth: dict[str, str]) 
     items = trend.json()["data"]["items"]
     assert len(items) == 7
     assert items[-1]["total"] >= 1
+
+
+# ---------------- V1.1：生成幂等 / 素材复用 / 错误分类 ----------------
+
+
+def _free_tcp_port() -> int:
+    """取一个当前空闲的本地端口；套接字关闭后连接会立刻失败，用来模拟复用服务不可达。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@contextmanager
+def _reuse_check_server(response: dict) -> Iterator[tuple[str, list[dict]]]:
+    """启动极简 /api/v1/reuse/check 服务：记录请求体并返回固定命中结果。"""
+    requests: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定命名
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            requests.append({"path": self.path, "body": body})
+            payload = json.dumps(response).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args: object, **kwargs: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        yield f"http://{host}:{port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_idempotency_header_returns_existing_task(client: TestClient, auth: dict[str, str]) -> None:
+    key = f"idem-header-{uuid.uuid4().hex}"
+    prompt = f"idempotency header {uuid.uuid4().hex}"
+    headers = {**auth, "Idempotency-Key": key}
+    payload = {"prompt": prompt, "kind": "text2image"}
+
+    first = client.post("/api/v1/generation/tasks", headers=headers, json=payload)
+    assert first.status_code == 200, first.text
+    first_data = first.json()["data"]
+    assert first_data["reused_existing"] is False
+    assert first_data["task_id"] == first_data["id"]
+
+    second = client.post("/api/v1/generation/tasks", headers=headers, json=payload)
+    assert second.status_code == 200, second.text
+    second_data = second.json()["data"]
+    assert second_data["id"] == first_data["id"]
+    assert second_data["task_id"] == first_data["id"]
+    assert second_data["reused_existing"] is True
+
+    with SessionLocal() as db:
+        task_count = db.query(GenerationTask).filter(GenerationTask.prompt == prompt).count()
+        request_count = db.query(GenerationRequestRecord).filter(GenerationRequestRecord.task_id == first_data["id"]).count()
+    assert task_count == 1
+    assert request_count == 1
+
+
+def test_idempotency_body_key_is_supported(client: TestClient, auth: dict[str, str]) -> None:
+    key = f"idem-body-{uuid.uuid4().hex}"
+    prompt = f"idempotency body {uuid.uuid4().hex}"
+    payload = {"prompt": prompt, "kind": "text2image", "idempotency_key": key}
+
+    first = client.post("/api/generation/tasks", headers=auth, json=payload)
+    assert first.status_code == 200, first.text
+    second = client.post("/api/generation/tasks", headers=auth, json=payload)
+    assert second.status_code == 200, second.text
+
+    first_data = first.json()["data"]
+    second_data = second.json()["data"]
+    assert first_data["reused_existing"] is False
+    assert second_data["reused_existing"] is True
+    assert second_data["id"] == first_data["id"]
+
+
+def test_default_hash_dedupes_identical_requests(client: TestClient, auth: dict[str, str]) -> None:
+    payload = {
+        "prompt": f"default hash dedupe {uuid.uuid4().hex}",
+        "negative_prompt": "lowres, bad anatomy",
+        "kind": "text2image",
+        "seed": 20261211,
+        "params": {"steps": 20, "cfg_scale": 6.5},
+    }
+    first = client.post("/api/generation/tasks", headers=auth, json=payload)
+    assert first.status_code == 200, first.text
+    second = client.post("/api/generation/tasks", headers=auth, json=payload)
+    assert second.status_code == 200, second.text
+
+    first_data = first.json()["data"]
+    second_data = second.json()["data"]
+    assert first_data["reused_existing"] is False
+    assert second_data["reused_existing"] is True
+    assert second_data["id"] == first_data["id"]
+
+
+def test_material_reuse_hit_skips_provider(
+    client: TestClient, auth: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompt = f"material reuse hit {uuid.uuid4().hex}"
+    reused_url = "http://material-hub.test/reuse/paris-beach.png"
+    with _reuse_check_server({"hit": True, "asset_url": reused_url, "score": 0.87}) as (base, requests):
+        monkeypatch.setattr(settings, "material_hub_url", base)
+        # provider 故意给一个不存在的名字：只要命中复用就不会走 provider，任务仍成功
+        data = _create_task(client, auth, prompt=prompt, provider="no_such_provider")
+
+    assert data["status"] == "succeeded", data
+    assert data["material_asset_url"] == reused_url
+    assert data["reuse_score"] == 0.87
+    assert data["cost_saved"] == 0.0
+    assert data["asset_id"] is None
+    assert len(requests) == 1
+    assert requests[0]["path"] == "/api/v1/reuse/check"
+    assert requests[0]["body"] == {"prompt": prompt, "kind": "text2image", "min_score": 0.35}
+
+
+def test_material_reuse_unreachable_fails_open(
+    client: TestClient, auth: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompt = f"material reuse unreachable {uuid.uuid4().hex}"
+    monkeypatch.setattr(settings, "material_hub_url", f"http://127.0.0.1:{_free_tcp_port()}")
+    monkeypatch.setattr(settings, "material_hub_timeout_ms", 200)
+
+    data = _create_task(client, auth, prompt=prompt)
+    assert data["status"] == "succeeded", data
+    assert data["material_asset_url"] == ""
+    assert data["reuse_score"] is None
+
+
+def test_timeout_error_class(client: TestClient, auth: dict[str, str]) -> None:
+    data = _create_task(
+        client,
+        auth,
+        prompt=f"timeout class {uuid.uuid4().hex}",
+        params={"force_timeout": True},
+    )
+    assert data["status"] == "timeout"
+    assert data["error_class"] == "timeout"
+
+
+def test_invalid_error_class_blocks_retry(client: TestClient, auth: dict[str, str]) -> None:
+    data = _create_task(
+        client,
+        auth,
+        prompt=f"invalid class {uuid.uuid4().hex}",
+        provider="no_such_provider",
+    )
+    assert data["status"] == "failed"
+    assert data["error_class"] == "invalid"
+
+    response = client.post(f"/api/generation/tasks/{data['id']}/retry", headers=auth, json={"params": {"steps": 12}})
+    assert response.status_code == 409
+    assert response.json()["code"] == 40900

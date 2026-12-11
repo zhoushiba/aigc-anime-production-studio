@@ -3,7 +3,7 @@
 > 把「一句设定」变成「一集成片」的 AIGC 动漫制作工作台：剧本 → 分镜 → 角色设定卡 → 提示词构建 → 文生图/图生视频任务 → 素材二次优化 → 成片合成单导出 → 审核流 → 数据看板。
 
 ```
-Python 3.11 · FastAPI · SQLAlchemy 2 · SQLite   |   Vue 3 · Vite · TypeScript · Element Plus   |   pytest 42 passed   |   MIT
+Python 3.11 · FastAPI · SQLAlchemy 2 · SQLite   |   Vue 3 · Vite · TypeScript · Element Plus   |   pytest 49 passed   |   MIT
 ```
 
 ## 界面预览
@@ -51,7 +51,7 @@ Python 3.11 · FastAPI · SQLAlchemy 2 · SQLite   |   Vue 3 · Vite · TypeScri
 - [x] **成片质检清单**：8 项检查项勾选并记录检查人
 - [x] **审核流**：提交 → 通过 / 驳回（必填意见）→ 状态流转，全程留痕
 - [x] **数据看板**：生成成功率、平均耗时、素材数、项目进度、近 7 日趋势、最近任务与最新素材
-- [x] **工程化**：统一响应体与异常、`X-Request-Id` 链路、Swagger 文档、42 个 pytest 用例、`docker-compose.yml` 与前端构建
+- [x] **工程化**：统一响应体与异常、`X-Request-Id` 链路、Swagger 文档、49 个 pytest 用例、生成幂等与失败分类（V1.1）、`docker-compose.yml` 与前端构建
 - [ ] 图生视频真实生成（当前 mock 产出单帧占位，真实视频需接 AnimateDiff/SVD + ffmpeg，见 roadmap）
 - [ ] 多租户与配额（当前所有登录用户共享数据，未做数据级权限隔离）
 
@@ -60,12 +60,12 @@ Python 3.11 · FastAPI · SQLAlchemy 2 · SQLite   |   Vue 3 · Vite · TypeScri
 | 层次 | 技术选型 | 说明 |
 |---|---|---|
 | 后端框架 | Python 3.11 + FastAPI 0.118 | 全异步路由、自动 OpenAPI 文档 |
-| ORM | SQLAlchemy 2.0（`Mapped` 声明式） | 20 张表，SQLite 默认，可切 PostgreSQL/MySQL |
+| ORM | SQLAlchemy 2.0（`Mapped` 声明式） | 21 张表，SQLite 默认，可切 PostgreSQL/MySQL |
 | 校验 | Pydantic v2 | 枚举校验（景别/机位/运镜/状态）、长度限制 |
 | 鉴权 | PyJWT（HS256）+ PBKDF2-SHA256 | token 12 小时，密码 12 万轮加盐 |
 | 生成执行 | `ThreadPoolExecutor` + 数据库状态机 | 任务排队、进度、超时、重启回收，无需 Redis/Celery |
 | 图像渲染 | Pillow 11+ | mock provider 离线渲染占位图与缩略图 |
-| 测试 | pytest 8 + httpx TestClient | 42 个用例，临时 SQLite，覆盖全链路 |
+| 测试 | pytest 8 + httpx TestClient | 49 个用例，临时 SQLite，覆盖全链路 |
 | 前端框架 | Vue 3.5 + TypeScript 5.6 + Vite 6 | hash 路由（静态托管零配置） |
 | UI | Element Plus 2.9 + 自定义暗色工作室主题 | 表格 / 抽屉 / 弹窗 / 上传 / 进度条 |
 | 状态与请求 | Pinia + axios 封装 | token 持久化、统一错误提示、文件流下载 |
@@ -128,7 +128,7 @@ aigc-anime-production-studio/
 │   │   │   └── providers/     # base/mock/comfyui/openai 适配层
 │   │   └── crud/              # 查询函数（series/production/assets/common）
 │   ├── scripts/               # 冒烟、截图、种子增强、DB 导出
-│   ├── tests/                 # 42 个 pytest 用例（API 全链路）
+│   ├── tests/                 # 49 个 pytest 用例（API 全链路）
 │   ├── requirements.txt
 │   └── Dockerfile
 ├── frontend/
@@ -251,6 +251,47 @@ $token = $login.data.token
 curl.exe -s "http://127.0.0.1:8000/api/episodes/1/shots" -H "Authorization: Bearer $token"
 ```
 
+## V1.1 更新
+
+V1.1 在原有生成链路之上补齐三件事：**请求幂等**、**生成前素材复用检查**、**失败分类与重试策略**。增量实现：不重写、不新增依赖、不改前端；完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 1. 生成请求幂等
+
+- 幂等键优先级：请求头 `Idempotency-Key` > body 字段 `idempotency_key` > 内容哈希 `sha256(kind|prompt|negative_prompt|seed|model|size)`。
+- 命中已有键时**不新建任务**，直接返回原任务，响应 `data` 带 `reused_existing: true` 与 `task_id`；新任务为 `reused_existing: false`。
+- 并发安全：`generation_requests.request_hash` 唯一索引，触发 `IntegrityError` 时回滚本次任务并回查已存在任务返回。
+- 二次优化、批量重绘、任务重试是「明确要一张新图」的操作，不参与幂等去重。
+- 注意：默认哈希不含 `steps` 等 params（只含 `size`），只改采样步数会命中旧任务；需要区分时请显式传 `Idempotency-Key`。
+
+```powershell
+# 同一 Idempotency-Key 重复提交，只会创建一个任务（第二次 reused_existing=true）
+curl.exe -s -X POST http://127.0.0.1:8000/api/v1/generation/tasks `
+  -H "Authorization: Bearer $token" -H "Content-Type: application/json" `
+  -H "Idempotency-Key: storyboard-shot-12-v1" `
+  -d '{\"prompt\":\"silver haired girl on a lighthouse\",\"kind\":\"text2image\"}'
+```
+
+### 2. 生成前素材复用检查（默认关闭）
+
+- 配置 `MATERIAL_HUB_URL`（默认空 = 关闭）与 `MATERIAL_HUB_TIMEOUT_MS`（默认 800ms）后，新请求会先 `POST {MATERIAL_HUB_URL}/api/v1/reuse/check`，body 为 `{prompt, kind, min_score: 0.35}`。
+- 命中（读取 `asset_url` / `image_url` / `video_url` 与 `score`）时**跳过 provider 调用**，任务直接置 `succeeded`，并写入 `material_asset_url`、`reuse_score`、`cost_saved`（按任务成本估算，当前无成本模型时为 0）。
+- 未命中、超时、连接失败、返回体不合法一律 **fail-open**：只记 warning，继续原来的生成流程。
+
+### 3. 错误分类与重试策略
+
+- 任务新增 `error_class`：`timeout` / `rate_limit` / `server` / `invalid` / `unknown`。
+- 可重试：`timeout`、`rate_limit`、`server`；不可重试：`invalid`（参数 / 配置 / 权限类）与 `unknown`——任务直接标记 `failed`，`POST /api/generation/tasks/{id}/retry` 返回 409，避免无意义重跑。
+
+### 4. 如何验证
+
+```powershell
+cd backend
+python -m pytest            # 49 passed
+```
+
+- `test_production_flow.py` 覆盖：同一幂等键重复提交只产生 1 个任务、body 键与默认哈希去重、复用命中跳过 provider 且写 3 个字段、复用服务不可达仍成功、timeout / invalid 错误分类与不可重试拦截。
+- 手动验证幂等：用同一个 `Idempotency-Key` 连续提交两次，第二次响应 `data.reused_existing` 为 `true`，且 `GET /api/generation/tasks` 的任务总数不增加。
+
 ## 测试
 
 ```powershell
@@ -258,14 +299,14 @@ cd backend
 python -m pytest -q
 ```
 
-真实结果（2025-11-22 本机实测）：
+真实结果（2026-12-11 本机实测，V1.1.0）：
 
 ```
-........................................                                  [100%]
-42 passed in 22.07s
+.................................................                        [100%]
+49 passed in 12.82s
 ```
 
-- 用例文件：`backend/tests/test_auth_projects.py`（24 个，认证/项目/剧本/场次/分镜/角色/场景卡/提示词/元数据）与 `backend/tests/test_production_flow.py`（18 个，生成任务成功/超时/未知服务/取消/重试、素材评分与二次优化、合成单与四种导出、质检、审核流转、看板）。
+- 用例文件：`backend/tests/test_auth_projects.py`（24 个，认证/项目/剧本/场次/分镜/角色/场景卡/提示词/元数据）与 `backend/tests/test_production_flow.py`（25 个，生成任务成功/超时/未知服务/取消/重试、素材评分与二次优化、合成单与四种导出、质检、审核流转、看板；V1.1 新增幂等 / 素材复用 / 错误分类 7 个）。
 - 测试隔离：`conftest.py` 在导入应用前把 `DATABASE_URL` 指到临时目录的 SQLite，`GENERATION_INLINE=1` 让生成同步执行，每个测试都用独立临时库，不污染开发数据。
 
 前端构建验证：
@@ -279,7 +320,7 @@ npm run build
 端到端冒烟（真实运行中的服务，非 mock 断言）：
 
 ```
-[1] /health -> ok · AIGC 动漫番剧制作工作台 v1.0.0 · providers=[mock(可用), comfyui(未配置), openai(未配置)]
+[1] /health -> ok · AIGC 动漫番剧制作工作台 v1.1.0 · providers=[mock(可用), comfyui(未配置), openai(未配置)]
 [9] 提交生成任务 #3：queued
     轮询 #3 -> running（15%）
     轮询 #3 -> succeeded（100%）
@@ -305,7 +346,7 @@ npm run build
 
 ## 后续规划
 
-- **v1.1 体验**：素材并排对比（原图/重绘图滑动 + 差值高亮）、分镜批量生成、剧本 AI 辅助起草、素材回收站。
+- **v1.1（已完成，见 [CHANGELOG.md](CHANGELOG.md)）**：生成请求幂等、生成前素材复用检查（Material Hub，默认关闭）、失败分类与重试策略；素材并排对比、分镜批量生成、剧本 AI 辅助起草、素材回收站顺延到 v1.2。
 - **v1.2 工程化**：Alembic 迁移、生成任务迁 Celery/Redis 支持多机与优先级、`/media` 私有化签名 URL、操作审计日志、OpenTelemetry 全链路追踪。
 - **v2.0 生产能力**：图生视频真实接入（AnimateDiff / SVD）+ ffmpeg 按合成单自动串片出 MP4、LoRA 训练任务登记与 IP-Adapter 参考图链路、多租户与配额计费、移动端适配。
 

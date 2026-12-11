@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Header, Query
 
 from app import serializers
 from app.crud import get_task, list_tasks
@@ -21,10 +21,25 @@ def providers() -> dict:
     return ok({"items": list_providers()})
 
 
-@router.post("/tasks", summary="提交生成任务（文生图 / 图生视频）")
-def create_task(payload: TaskCreate, db: DbSession, user: CurrentUser) -> dict:
-    task = generation.create_task(db, payload, user)
-    return ok(serializers.task(db, task), "任务已提交")
+@router.post("/tasks", summary="提交生成任务（文生图 / 图生视频，支持 Idempotency-Key 幂等）")
+def create_task(
+    payload: TaskCreate,
+    db: DbSession,
+    user: CurrentUser,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    task, reused_existing = generation.create_task(db, payload, user, idempotency_key)
+    data = serializers.task(db, task)
+    # V1.1：显式返回幂等命中标记与原任务 ID，客户端可据此判断是否复用了已有任务
+    data["reused_existing"] = reused_existing
+    data["task_id"] = task.id
+    if reused_existing:
+        message = "任务已存在，直接返回原任务"
+    elif task.material_asset_url:
+        message = "命中素材复用，已跳过生成"
+    else:
+        message = "任务已提交"
+    return ok(data, message)
 
 
 @router.get("/tasks", summary="生成任务列表（可按状态 / 项目 / 分镜过滤）")

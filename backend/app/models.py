@@ -227,12 +227,18 @@ class GenerationTask(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
     progress: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str] = mapped_column(Text, default="")
+    # V1.1：失败分类（timeout / rate_limit / server / invalid / unknown），重试策略按类判断
+    error_class: Mapped[str | None] = mapped_column(String(32), nullable=True)
     asset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     seed: Mapped[int] = mapped_column(Integer, default=0)
     canceled: Mapped[bool] = mapped_column(Boolean, default=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    # V1.1：素材复用命中信息（命中即跳过 provider，任务直接 succeeded）
+    material_asset_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    reuse_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cost_saved: Mapped[float] = mapped_column(Float, default=0.0)
     created_by: Mapped[str] = mapped_column(String(50), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
 
@@ -375,3 +381,19 @@ class Review(Base):
     reviewer_name: Mapped[str] = mapped_column(String(50), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class GenerationRequestRecord(Base):
+    """生成请求幂等记录（V1.1）：Idempotency-Key / 请求哈希 → 已创建的任务。
+
+    request_hash 上的唯一索引是并发兜底：两个请求同时提交时只有一个能插入成功，
+    另一个触发 IntegrityError，回滚后按 hash 找回原任务。
+    """
+
+    __tablename__ = "generation_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("generation_tasks.id"), index=True)
+    request_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    kind: Mapped[str] = mapped_column(String(20), default="text2image")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

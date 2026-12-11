@@ -230,6 +230,8 @@ class TaskCreate(BaseSchema):
     scene_card_id: int | None = None
     seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
     params: dict[str, Any] = Field(default_factory=dict)
+    # V1.1：幂等键（请求头 Idempotency-Key 优先；都不传时用请求内容哈希）
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class TaskRetry(BaseSchema):

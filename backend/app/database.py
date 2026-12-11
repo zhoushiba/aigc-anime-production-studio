@@ -63,8 +63,31 @@ def session_scope() -> Iterator[Session]:
         db.close()
 
 
+def _ensure_legacy_columns() -> None:
+    """V1.1：给已存在的 SQLite 老库补 generation_tasks 新列。
+
+    create_all 只建缺失的表、不会 ALTER 已有表，所以这里用 ALTER TABLE 做增量迁移。
+    其他数据库（MySQL/PostgreSQL）请按 docs/database.md 执行 DDL 后启动。
+    """
+    if not settings.database_url.startswith("sqlite"):
+        return
+    additions = {
+        "material_asset_url": "VARCHAR(1024)",
+        "reuse_score": "FLOAT",
+        "cost_saved": "FLOAT DEFAULT 0",
+        "error_class": "VARCHAR(32)",
+    }
+    with engine.begin() as conn:
+        rows = conn.exec_driver_sql("PRAGMA table_info(generation_tasks)").fetchall()
+        existing = {row[1] for row in rows}
+        for column, ddl in additions.items():
+            if column not in existing:
+                conn.exec_driver_sql(f"ALTER TABLE generation_tasks ADD COLUMN {column} {ddl}")
+
+
 def init_db() -> None:
-    """建表（幂等）。"""
+    """建表（幂等），并兼容升级 V1.1 之前创建的 SQLite 老库。"""
     from app import models  # noqa: F401  确保模型已注册
 
     Base.metadata.create_all(bind=engine)
+    _ensure_legacy_columns()

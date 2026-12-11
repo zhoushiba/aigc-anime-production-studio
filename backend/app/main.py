@@ -86,6 +86,13 @@ for module in (series, storyboard, generation, assets, composition, reviews, das
     app.include_router(module.router, prefix=settings.api_prefix, dependencies=[Depends(get_current_user)])
 app.include_router(meta.router, prefix=settings.api_prefix)
 app.include_router(auth.router, prefix=settings.api_prefix)
+# V1.1：设计文档约定 /api/v1 生成接口，这里挂一份别名（旧 /api 前缀保持兼容，前端无需改动）
+app.include_router(
+    generation.router,
+    prefix=f"{settings.api_prefix}/v1",
+    dependencies=[Depends(get_current_user)],
+    include_in_schema=False,
+)
 
 settings.ensure_dirs()
 app.mount("/media", StaticFiles(directory=str(settings.storage_dir)), name="media")

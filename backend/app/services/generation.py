@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import threading
@@ -14,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -21,12 +23,14 @@ from app.database import session_scope
 from app.errors import ConflictError, NotFoundError
 from app.models import (
     Asset,
+    GenerationRequestRecord,
     GenerationTask,
     PromptHistory,
     Series,
     StoryboardShot,
     utcnow,
 )
+from app.services import material_reuse
 from app.services.image_utils import save_asset_image
 from app.services.providers import (
     GenerationRequest,
@@ -36,10 +40,76 @@ from app.services.providers import (
     ProviderTimeout,
     get_provider,
 )
+from app.services.request_hash import build_request_hash
 
 logger = logging.getLogger("app.generation")
 
 TERMINAL_STATUSES = {"succeeded", "failed", "timeout", "canceled"}
+
+# ---------------- V1.1 错误分类与重试判断 ----------------
+ERROR_CLASS_TIMEOUT = "timeout"
+ERROR_CLASS_RATE_LIMIT = "rate_limit"
+ERROR_CLASS_SERVER = "server"
+ERROR_CLASS_INVALID = "invalid"
+ERROR_CLASS_UNKNOWN = "unknown"
+
+#: 可重试错误类型；不在集合内的（invalid / unknown）直接 failed，重试接口也会拒绝
+RETRYABLE_ERROR_CLASSES = {ERROR_CLASS_TIMEOUT, ERROR_CLASS_RATE_LIMIT, ERROR_CLASS_SERVER}
+
+_ERROR_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (ERROR_CLASS_TIMEOUT, ("timeout", "timed out", "超时", "截止时间", "deadline")),
+    (ERROR_CLASS_RATE_LIMIT, ("429", "rate limit", "rate_limit", "too many requests", "限流")),
+    (
+        ERROR_CLASS_SERVER,
+        (
+            "500",
+            "502",
+            "503",
+            "504",
+            "server error",
+            "internal server",
+            "bad gateway",
+            "service unavailable",
+            "服务端",
+            "网关",
+        ),
+    ),
+    (
+        ERROR_CLASS_INVALID,
+        (
+            "invalid",
+            "validation",
+            "bad request",
+            "参数",
+            "不支持",
+            "未配置",
+            "not configured",
+            "未知的生成后端",
+            "unauthorized",
+            "400",
+            "401",
+            "403",
+            "404",
+            "审核",
+            "moderation",
+            "policy",
+        ),
+    ),
+)
+
+
+def classify_error(message: str) -> str:
+    """把 provider 错误信息归类为 timeout / rate_limit / server / invalid / unknown。"""
+    text = (message or "").lower()
+    for error_class, hints in _ERROR_HINTS:
+        if any(hint in text for hint in hints):
+            return error_class
+    return ERROR_CLASS_UNKNOWN
+
+
+def is_retryable(error_class: str | None) -> bool:
+    """可重试类返回 True；invalid / unknown 视为不可重试（直接 failed）。"""
+    return (error_class or "") in RETRYABLE_ERROR_CLASSES
 
 
 def resolve_size(db: Session, task: GenerationTask) -> tuple[int, int]:
@@ -146,6 +216,7 @@ class GenerationRunner:
             task.progress = 15
             task.started_at = utcnow()
             task.error = ""
+            task.error_class = None
             payload = {
                 "prompt": task.prompt,
                 "negative_prompt": task.negative_prompt,
@@ -189,16 +260,21 @@ class GenerationRunner:
             return path.name
 
     def _finish(self, task_id: int, status: str, error: str) -> None:
+        error_class = "" if status == "succeeded" else classify_error(error)
+        if error_class and not is_retryable(error_class):
+            # V1.1：不可重试类（invalid / unknown）直接 failed，不再保留 timeout 等可重试状态
+            status = "failed"
         with session_scope() as db:
             task = db.get(GenerationTask, task_id)
             if task is None:
                 return
             task.status = status
             task.error = error[:1000]
+            task.error_class = error_class
             task.finished_at = utcnow()
             if task.started_at is not None:
                 task.duration_ms = int((task.finished_at - task.started_at).total_seconds() * 1000)
-            logger.info("生成任务 %s 结束：%s", task_id, status)
+            logger.info("生成任务 %s 结束：%s（error_class=%s）", task_id, status, error_class or "-")
 
     def _persist(
         self,
@@ -242,6 +318,7 @@ class GenerationRunner:
             task.finished_at = utcnow()
             task.duration_ms = duration_ms
             task.error = ""
+            task.error_class = None
             if task.shot_id:
                 shot = db.get(StoryboardShot, task.shot_id)
                 if shot is not None:
@@ -261,6 +338,8 @@ class GenerationRunner:
                 if task.status == "running":
                     task.status = "failed"
                     task.error = "服务重启，任务中断，请重试"
+                    # 基础设施中断属于可重试类，允许手动重跑
+                    task.error_class = ERROR_CLASS_SERVER
                     task.finished_at = utcnow()
             return {"interrupted": len(stuck)}
 
@@ -269,15 +348,92 @@ runner = GenerationRunner()
 
 
 # ---------------- 业务服务函数 ----------------
-def create_task(db: Session, payload, user) -> GenerationTask:
-    """创建生成任务：入库 → 记提示词历史 → 提交线程池（或同步执行）。"""
+def _size_token(params: dict) -> str:
+    """取请求内容里的尺寸标识参与幂等哈希（size 优先，其次 width x height）。"""
+    size = params.get("size")
+    if isinstance(size, str) and size.strip():
+        return size.strip()
+    if isinstance(size, (list, tuple)) and len(size) == 2:
+        return f"{size[0]}x{size[1]}"
+    width, height = params.get("width"), params.get("height")
+    if width is not None and height is not None:
+        return f"{width}x{height}"
+    return ""
+
+
+def _normalize_idempotency_key(raw: str) -> str:
+    """幂等键归一化：去空白；超长时再做一层 sha256，避免超出列长度。"""
+    key = raw.strip()
+    if len(key) > 64:
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return key
+
+
+def _cost_saved(task: GenerationTask) -> float:
+    """复用命中省下的成本：取任务 cost_estimate；当前 V1.1 还没有该字段，缺省为 0。"""
+    return round(float(getattr(task, "cost_estimate", 0.0) or 0.0), 4)
+
+
+def _find_reused_task(db: Session, request_hash: str) -> GenerationTask | None:
+    """按幂等键找回已创建的任务。"""
+    record = db.scalar(
+        select(GenerationRequestRecord).where(GenerationRequestRecord.request_hash == request_hash)
+    )
+    if record is None:
+        return None
+    return db.get(GenerationTask, record.task_id)
+
+
+def create_task(
+    db: Session,
+    payload,
+    user,
+    idempotency_key: str | None = None,
+    *,
+    dedupe: bool = True,
+) -> tuple[GenerationTask, bool]:
+    """创建生成任务：幂等检查 → 素材复用检查 → 入库 → 提交线程池（或同步执行）。
+
+    返回 ``(task, reused_existing)``：``reused_existing=True`` 表示命中幂等记录，
+    本次没有新建任务（并发时靠 request_hash 唯一索引 + IntegrityError 回滚重查兜底）。
+
+    ``dedupe=False`` 用于重跑 / 二次优化 / 批量重绘等「明确要新任务」的内部调用，
+    这些路径也不做素材复用检查（重绘就是要一张按修正词重画的新图）。
+    """
     provider_name = (payload.provider or settings.default_provider or "mock").lower()
     if payload.series_id is not None and db.get(Series, payload.series_id) is None:
         raise NotFoundError("剧集不存在")
     if payload.shot_id is not None and db.get(StoryboardShot, payload.shot_id) is None:
         raise NotFoundError("分镜不存在")
 
-    seed = payload.seed if payload.seed is not None else random.randint(1, 2**31 - 1)
+    explicit_seed = payload.seed
+    seed = explicit_seed if explicit_seed is not None else random.randint(1, 2**31 - 1)
+    params = dict(payload.params or {})
+
+    request_hash: str | None = None
+    if dedupe:
+        # 幂等键优先级：请求头 Idempotency-Key > body.idempotency_key > 内容哈希
+        raw_key = (idempotency_key or getattr(payload, "idempotency_key", None) or "").strip()
+        request_hash = (
+            _normalize_idempotency_key(raw_key)
+            if raw_key
+            else build_request_hash(
+                kind=payload.kind,
+                prompt=payload.prompt,
+                negative_prompt=payload.negative_prompt,
+                seed=explicit_seed if explicit_seed is not None else 0,
+                model=provider_name,
+                size=_size_token(params),
+            )
+        )
+        existing = _find_reused_task(db, request_hash)
+        if existing is not None:
+            logger.info("生成请求幂等命中 %s，返回原任务 #%s", request_hash[:12], existing.id)
+            return existing, True
+
+    # 生成前素材复用检查：命中则跳过 provider 调用，任务直接 succeeded；任何异常 fail-open
+    reuse_hit = material_reuse.check_reuse(prompt=payload.prompt, kind=payload.kind) if dedupe else None
+
     task = GenerationTask(
         series_id=payload.series_id,
         episode_id=payload.episode_id,
@@ -286,12 +442,20 @@ def create_task(db: Session, payload, user) -> GenerationTask:
         provider=provider_name,
         prompt=payload.prompt,
         negative_prompt=payload.negative_prompt,
-        params_json=dict(payload.params or {}),
+        params_json=params,
         status="queued",
         progress=0,
         seed=seed,
         created_by=user.username,
     )
+    if reuse_hit is not None:
+        task.status = "succeeded"
+        task.progress = 100
+        task.material_asset_url = reuse_hit.asset_url
+        task.reuse_score = reuse_hit.score
+        task.cost_saved = _cost_saved(task)
+        task.started_at = utcnow()
+        task.finished_at = task.started_at
     db.add(task)
     db.flush()
     db.add(
@@ -302,24 +466,52 @@ def create_task(db: Session, payload, user) -> GenerationTask:
             kind=payload.kind,
             prompt=payload.prompt,
             negative_prompt=payload.negative_prompt,
-            params_json=dict(payload.params or {}),
+            params_json=params,
             created_by=user.username,
         )
     )
-    db.commit()
+    if request_hash is not None:
+        db.add(GenerationRequestRecord(task_id=task.id, request_hash=request_hash, kind=payload.kind))
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发兜底：另一个请求先写入了同一 request_hash，回滚本次任务后返回它的任务
+        db.rollback()
+        if request_hash is None:
+            raise
+        existing = _find_reused_task(db, request_hash)
+        if existing is None:
+            raise
+        logger.info("生成请求并发幂等冲突，回滚后返回已存在任务 #%s", existing.id)
+        return existing, True
     db.refresh(task)
 
+    if reuse_hit is not None:
+        logger.info(
+            "生成任务 %s 命中素材复用（score=%.3f），跳过 provider，素材=%s",
+            task.id,
+            reuse_hit.score,
+            reuse_hit.asset_url,
+        )
+        return task, False
     if settings.generation_inline:
         runner.run(task.id)
         db.expire_all()
         task = db.get(GenerationTask, task.id)
     else:
         runner.submit(task.id)
-    return task
+    return task, False
 
 
 def retry_task(db: Session, task: GenerationTask, payload, user) -> GenerationTask:
-    """重跑：复制参数生成新任务（保留原任务作为历史记录）。"""
+    """重跑：复制参数生成新任务（保留原任务作为历史记录）。
+
+    V1.1：不可重试类错误（invalid / unknown）直接拒绝，避免无意义重跑；
+    重跑是一次「新的尝试」，不参与幂等去重（否则同参数重试会被旧任务吞掉）。
+    """
+    if task.error_class and not is_retryable(task.error_class):
+        raise ConflictError(f"任务错误类型 {task.error_class} 不可重试，请修正参数或配置后重新提交")
+
     from app.schemas import TaskCreate
 
     new_payload = TaskCreate(
@@ -335,7 +527,8 @@ def retry_task(db: Session, task: GenerationTask, payload, user) -> GenerationTa
         seed=None,
         params={**(task.params_json or {}), **((payload.params if payload else None) or {})},
     )
-    return create_task(db, new_payload, user)
+    new_task, _ = create_task(db, new_payload, user, dedupe=False)
+    return new_task
 
 
 def cancel_task(db: Session, task: GenerationTask) -> GenerationTask:

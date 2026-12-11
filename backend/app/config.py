@@ -27,11 +27,19 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _read_version(default: str = "1.1.0") -> str:
+    """版本号单一来源：优先读仓库根目录 VERSION，缺失时回退默认值。"""
+    try:
+        return (PROJECT_DIR / "VERSION").read_text(encoding="utf-8").strip() or default
+    except OSError:
+        return default
+
+
 class Settings:
     """运行期配置（读取一次环境变量，测试通过 conftest 提前注入）。"""
 
     app_name = "AIGC 动漫番剧制作工作台"
-    app_version = "1.0.0"
+    app_version = _read_version()
     api_prefix = "/api"
     env = os.getenv("APP_ENV", "dev")
 
@@ -49,6 +57,10 @@ class Settings:
     generation_workers = _env_int("GENERATION_WORKERS", 2)
     generation_deadline_seconds = _env_int("GENERATION_DEADLINE_SECONDS", 60)
     default_provider = os.getenv("GENERATION_PROVIDER", "mock")
+
+    # V1.1：生成前素材复用检查（material-hub）。留空 = 关闭；超时/连不上一律 fail-open
+    material_hub_url = os.getenv("MATERIAL_HUB_URL", "").rstrip("/")
+    material_hub_timeout_ms = _env_int("MATERIAL_HUB_TIMEOUT_MS", 800)
 
     # 真实服务接入（留空即视为不可用，降级提示见 docs/deployment.md）
     comfyui_base_url = os.getenv("COMFYUI_BASE_URL", "")

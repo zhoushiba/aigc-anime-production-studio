@@ -269,6 +269,11 @@ def task(db: Session, obj: Any) -> dict[str, Any]:
         "seed": obj.seed,
         "asset_id": obj.asset_id,
         "asset_url": media_url(asset.thumb_path or asset.file_path) if asset is not None else "",
+        # V1.1：素材复用与失败分类（复用命中时 asset_id 为空，素材地址在 material_asset_url）
+        "material_asset_url": obj.material_asset_url or "",
+        "reuse_score": obj.reuse_score,
+        "cost_saved": float(obj.cost_saved or 0.0),
+        "error_class": obj.error_class or "",
         "duration_ms": obj.duration_ms,
         "created_by": obj.created_by,
         "created_at": iso(obj.created_at),

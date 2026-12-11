@@ -101,7 +101,7 @@ def revise_asset(asset_id: int, payload: AssetReviseRequest, db: DbSession, user
     asset = get_asset(db, asset_id)
     fix_prompt = prompt_builder.fix_prompt(asset.prompt, payload.issues)
     kind = "img2video" if asset.kind == "animation" else "text2image"
-    task = generation.create_task(
+    task, _ = generation.create_task(
         db,
         TaskCreate(
             prompt=fix_prompt,
@@ -116,6 +116,7 @@ def revise_asset(asset_id: int, payload: AssetReviseRequest, db: DbSession, user
             params={"revision_of": asset.id, "steps": 28, "cfg_scale": 7.0},
         ),
         user,
+        dedupe=False,  # 二次优化是一次明确的新生成，不参与幂等去重 / 素材复用
     )
     revision = add_revision(
         db,
@@ -149,7 +150,7 @@ def batch_action(payload: AssetBatchRequest, db: DbSession, user: CurrentUser) -
     for asset_id in payload.ids:
         asset = get_asset(db, asset_id)
         if payload.action == "regenerate":
-            task = generation.create_task(
+            task, _ = generation.create_task(
                 db,
                 TaskCreate(
                     prompt=asset.prompt,
@@ -164,6 +165,7 @@ def batch_action(payload: AssetBatchRequest, db: DbSession, user: CurrentUser) -
                     params={**(asset.meta_json or {}), "regenerate_of": asset.id},
                 ),
                 user,
+                dedupe=False,  # 批量重绘每次都要产出新任务，不参与幂等去重 / 素材复用
             )
             created_tasks.append(serializers.task(db, task))
         else:
